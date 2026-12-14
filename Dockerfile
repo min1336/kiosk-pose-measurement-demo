@@ -1,7 +1,7 @@
 FROM python:3.12.12-slim-bookworm
 
-# mediapipe/opencv 런타임 의존 라이브러리
-RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 \
+# mediapipe/opencv 런타임 의존 라이브러리 (mediapipe 1.x는 EGL/GLES 필요)
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 libegl1 libgles2 \
     && rm -rf /var/lib/apt/lists/*
 
 # uv 버전 고정 (latest 태그는 바뀔 수 있다)
