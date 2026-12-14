@@ -8,6 +8,7 @@ dependencies = [
     "mediapipe>=1.4.0",
     "numpy>=2.5.5",
     "opencv-python-headless>=5.1.0.95",
+    "pillow>=12",
     "python-multipart>=0.0.34",
     "sqlalchemy>=2.1.10",
     "uvicorn>=0.56.0",

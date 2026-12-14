@@ -1,6 +1,7 @@
 """이미지 바이트 → 랜드마크. 분석 엔진을 인터페이스 뒤에 숨겨 API와 분리한다."""
 
 import hashlib
+import io
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,10 +10,12 @@ from typing import Protocol
 import cv2
 import mediapipe as mp
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 
 from app.pose.metrics import Landmark
 
-# 디코딩 폭탄 방지: 업로드 바이트가 작아도 픽셀 수가 거대할 수 있다
+# 디코딩 폭탄 방지: 업로드 바이트가 작아도 픽셀 수가 거대할 수 있다 (161KB PNG → 12000x12000).
+# 그래서 전체 디코딩 '전에' 헤더의 가로·세로만 읽어 거른다.
 MAX_PIXELS = 4096 * 4096
 
 
@@ -34,13 +37,23 @@ class PoseAnalyzer(Protocol):
 
 
 def decode_image(image_bytes: bytes) -> np.ndarray:
-    """바이트를 RGB 배열로 한 번만 디코딩. 이미지가 아니거나 너무 크면 InvalidImageError."""
-    buf = np.frombuffer(image_bytes, dtype=np.uint8)
-    bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    """바이트를 RGB 배열로 디코딩. 이미지가 아니거나 너무 크면 InvalidImageError."""
+    try:
+        with Image.open(
+            io.BytesIO(image_bytes)
+        ) as im:  # 헤더만 읽는다 (픽셀은 아직 안 읽음)
+            width, height = im.size
+    except (
+        Image.DecompressionBombError
+    ) as exc:  # Pillow 자체 상한(약 1.8억 px)도 넘는 경우
+        raise InvalidImageError("이미지 해상도가 너무 큽니다") from exc
+    except (UnidentifiedImageError, OSError) as exc:
+        raise InvalidImageError("이미지를 디코딩할 수 없습니다") from exc
+    if width * height > MAX_PIXELS:
+        raise InvalidImageError("이미지 해상도가 너무 큽니다")
+    bgr = cv2.imdecode(np.frombuffer(image_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
     if bgr is None:
         raise InvalidImageError("이미지를 디코딩할 수 없습니다")
-    if bgr.shape[0] * bgr.shape[1] > MAX_PIXELS:
-        raise InvalidImageError("이미지 해상도가 너무 큽니다")
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)  # OpenCV는 BGR, MediaPipe는 RGB
 
 

@@ -23,7 +23,9 @@ def main(path: str) -> None:
     rgb = decode_image(Path(path).read_bytes())
     analyzer = MediaPipePoseAnalyzer(settings.model_path, settings.model_name)
     det = analyzer.detect(rgb)
-    quality = assess_quality(det.landmarks, settings.min_visibility)
+    quality = assess_quality(
+        det.landmarks, settings.min_visibility, det.width, det.height
+    )
     out = {
         "model_version": analyzer.model_version,
         "image_size": [det.width, det.height],

@@ -93,6 +93,8 @@ class MeasurementSession(Base):
     status: Mapped[SessionStatus] = mapped_column(
         default=SessionStatus.PENDING, index=True
     )
+    # 선점할 때마다 새로 발급. 결과 저장은 이 토큰이 일치할 때만 한다(늦게 끝난 워커의 덮어쓰기 방지).
+    claim_token: Mapped[str | None] = mapped_column(String(32))
     # 분석이 끝나면(done/retake) 원본 이미지는 삭제하고 None으로 둔다. 재계산은 랜드마크로 한다.
     image_path: Mapped[str | None]
     image_width: Mapped[int | None]
@@ -114,16 +116,22 @@ if settings.database_url.startswith("sqlite:///"):
         parents=True, exist_ok=True
     )
 
-engine = create_engine(settings.database_url, connect_args={"check_same_thread": False})
+IS_SQLITE = settings.database_url.startswith("sqlite")
+engine = create_engine(
+    settings.database_url,
+    connect_args={"check_same_thread": False} if IS_SQLITE else {},
+)
 
+if IS_SQLITE:  # PostgreSQL 등 다른 DB에는 적용하지 않는다
 
-@event.listens_for(engine, "connect")
-def _sqlite_pragmas(dbapi_conn, _):
-    # 데모용 SQLite: 읽기/쓰기 동시성을 위해 WAL, 잠금 대기 5초
-    cur = dbapi_conn.cursor()
-    cur.execute("PRAGMA journal_mode=WAL")
-    cur.execute("PRAGMA busy_timeout=5000")
-    cur.close()
+    @event.listens_for(engine, "connect")
+    def _sqlite_pragmas(dbapi_conn, _):
+        # 데모용 SQLite: 읽기/쓰기 동시성을 위해 WAL, 잠금 대기 5초, 외래 키 강제
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA busy_timeout=5000")
+        cur.execute("PRAGMA foreign_keys=ON")
+        cur.close()
 
 
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)

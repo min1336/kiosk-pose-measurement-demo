@@ -4,9 +4,9 @@ import { FilesetResolver, PoseLandmarker, DrawingUtils }
   from "/static/vendor/tasks-vision-1.4.0/vision_bundle.mjs";
 
 const METRIC_LABELS = {
-  left_knee_frontal_alignment: "무릎 정면 정렬 (좌)",
-  right_knee_frontal_alignment: "무릎 정면 정렬 (우)",
-  knee_alignment_asymmetry: "무릎 정렬 좌우 차이",
+  left_knee_valgus: "왼무릎 정렬 (+안쪽 / −바깥쪽)",
+  right_knee_valgus: "오른무릎 정렬 (+안쪽 / −바깥쪽)",
+  knee_valgus_asymmetry: "무릎 정렬 좌우 차이",
   shoulder_tilt: "어깨 기울기 (+면 왼쪽이 낮음)",
   pelvic_tilt: "골반 기울기 (+면 왼쪽이 낮음)",
 };
@@ -33,9 +33,6 @@ let subject = null;
 // 운영에서는 기관 키 대신 키오스크 전용·업로드 전용·단기 디바이스 토큰을 써야 한다.
 $("apiKey").value = sessionStorage.getItem("mmom.apiKey") || "";
 $("apiKey").addEventListener("change", (e) => sessionStorage.setItem("mmom.apiKey", e.target.value.trim()));
-localStorage.removeItem("mmom.apiKey");      // 이전 버전이 남긴 값 정리
-localStorage.removeItem("mmom.subjectId");
-localStorage.removeItem("mmom.subjectRef");
 
 async function api(path, options = {}) {
   const res = await fetch(path, { ...options,
@@ -49,7 +46,7 @@ async function api(path, options = {}) {
 }
 
 // ---------- 실시간 가이드 ----------
-// 서버 assess_quality와 같은 검사(visibility, x·y 화면 안) + 가이드 전용 검사(거리, 중앙).
+// 서버 assess_quality와 같은 검사(visibility, x·y 화면 안, 정면) + 가이드 전용 검사(거리, 중앙).
 function serverGateReasons(lms) {
   const out = [];
   for (const [name, idx] of Object.entries(config.key_landmarks)) {
@@ -60,12 +57,23 @@ function serverGateReasons(lms) {
   return out;
 }
 
+// 서버 facing_problem과 같은 규칙. 비거울 원본 좌표 기준 + 픽셀 비율로 계산한다.
+function isFacingCamera(lms) {
+  const k = config.key_landmarks, W = video.videoWidth, H = video.videoHeight;
+  const px = (i) => [lms[i].x * W, lms[i].y * H];
+  const [ls, rs, lh, rh] = [k.left_shoulder, k.right_shoulder, k.left_hip, k.right_hip].map(px);
+  if (ls[0] <= rs[0] || lh[0] <= rh[0]) return false;
+  const torso = Math.abs((lh[1] + rh[1]) / 2 - (ls[1] + rs[1]) / 2);
+  return torso > 0 && Math.hypot(ls[0] - rs[0], ls[1] - rs[1]) / torso >= config.min_frontal_width_ratio;
+}
+
 function evaluateGuide(lms) {
   if (!lms) return { ok: false, msg: "카메라 앞에 서 주세요" };
   const bad = serverGateReasons(lms);
   if (bad.some((n) => n.includes("ankle") || n.includes("knee")))
     return { ok: false, msg: "한두 걸음 뒤로 — 발끝까지 보이게" };
   if (bad.length) return { ok: false, msg: `${LANDMARK_KO[bad[0]]}이(가) 가려졌거나 화면 밖이에요` };
+  if (!isFacingCamera(lms)) return { ok: false, msg: "카메라를 정면으로 봐 주세요" };
   const k = config.key_landmarks;
   const top = Math.min(lms[k.left_shoulder].y, lms[k.right_shoulder].y);
   const bottom = Math.max(lms[k.left_ankle].y, lms[k.right_ankle].y);
@@ -104,6 +112,7 @@ function loop() {
     console.error("guide frame error", e);
   }
   $("btnMeasure").disabled = busy || !guideOk || !subject;
+  $("btnSubject").disabled = $("btnNext").disabled = busy;  // 측정 중 대상자 변경 금지
   requestAnimationFrame(loop);
 }
 
@@ -172,11 +181,11 @@ function captureFrame() {
   return new Promise((r) => c.toBlob(r, "image/jpeg", 0.92));
 }
 
-async function uploadWithRetry(blob, key) {
+async function uploadWithRetry(blob, subjectId, key) {
   for (let attempt = 1; ; attempt++) {
     const form = new FormData();
     form.append("image", blob, "capture.jpg");
-    form.append("subject_id", subject.id);
+    form.append("subject_id", subjectId);
     form.append("kiosk_id", "web-kiosk-1");
     try {
       // 같은 Idempotency-Key로 재전송하면 서버는 새 세션을 만들지 않고 기존 세션을 돌려준다
@@ -189,8 +198,10 @@ async function uploadWithRetry(blob, key) {
 }
 
 $("btnMeasure").addEventListener("click", async () => {
+  if (busy || !subject) return;  // 더블클릭으로 측정이 두 번 시작되지 않게
   busy = true;
-  const measuringFor = subject;
+  $("btnMeasure").disabled = $("btnSubject").disabled = $("btnNext").disabled = true;
+  const measuringFor = subject;  // 이후로는 이 대상자로만 업로드한다
   $("result").replaceChildren();
   try {
     for (const n of [3, 2, 1]) { $("countdown").textContent = n; await sleep(1000); }
@@ -200,7 +211,7 @@ $("btnMeasure").addEventListener("click", async () => {
       return;
     }
     guideEl.textContent = "분석 중…"; guideEl.className = "guide ok";
-    const created = await uploadWithRetry(await captureFrame(), crypto.randomUUID());
+    const created = await uploadWithRetry(await captureFrame(), measuringFor.id, crypto.randomUUID());
     $("measureStatus").textContent = "서버 분석 중…";
     let s = created;
     for (let i = 0; i < 60 && (s.status === "pending" || s.status === "processing"); i++) {
@@ -226,8 +237,12 @@ function renderResult(s, prev) {
       const tr = table.insertRow();
       tr.insertCell().textContent = label;
       const td = tr.insertCell();
-      td.textContent = `${s.metrics[k].toFixed(1)}°`;
-      if (prev?.metrics && prev.metrics_version === s.metrics_version) {  // 같은 공식끼리만 비교
+      const v = s.metrics[k];
+      td.textContent = typeof v === "number" ? `${v.toFixed(1)}°` : "—";
+      // 같은 공식·같은 모델끼리만 비교한다
+      const comparable = prev?.metrics && typeof prev.metrics[k] === "number" && typeof v === "number"
+        && prev.metrics_version === s.metrics_version && prev.model_version === s.model_version;
+      if (comparable) {
         const d = s.metrics[k] - prev.metrics[k];
         const span = document.createElement("span");
         span.className = "delta"; span.textContent = `${d >= 0 ? "+" : ""}${d.toFixed(1)}`;

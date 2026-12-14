@@ -5,6 +5,7 @@
 """
 
 import logging
+import uuid
 from collections.abc import Iterator
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -47,6 +48,7 @@ from app.pose.analyzer import (
 from app.pose.metrics import (
     KEY_LANDMARKS,
     METRICS_VERSION,
+    MIN_FRONTAL_WIDTH_RATIO,
     MetricsError,
     assess_quality,
     compute_metrics,
@@ -61,70 +63,99 @@ STATIC_DIR = ROOT_DIR / "static"
 # ---------- 분석 작업 ----------
 
 
-def claim(db: Session, session_id: str) -> bool:
-    """pending → processing 원자적 전이. 워커가 여러 개여도 한 곳만 성공한다."""
+def claim(db: Session, session_id: str) -> str | None:
+    """pending → processing 원자적 전이. 성공하면 선점 토큰, 이미 선점됐으면 None."""
+    token = uuid.uuid4().hex
     result = db.execute(
         update(MeasurementSession)
         .where(
             MeasurementSession.id == session_id,
             MeasurementSession.status == SessionStatus.PENDING,
         )
-        .values(status=SessionStatus.PROCESSING)
+        .values(status=SessionStatus.PROCESSING, claim_token=token)
     )
     db.commit()
-    return result.rowcount == 1
+    return token if result.rowcount == 1 else None
+
+
+def analyze(image_path: str, analyzer: PoseAnalyzer) -> dict:
+    """원본 이미지 → 저장할 결과 값. DB와 무관한 순수 처리."""
+    rgb = decode_image(Path(image_path).read_bytes())
+    det = analyzer.detect(rgb)
+    out: dict = {"image_width": det.width, "image_height": det.height}
+    if det.landmarks:  # retake여도 원천 결과를 남겨 임계값 조정 근거로 쓴다
+        out["landmarks"] = [lm.__dict__ for lm in det.landmarks]
+    quality = assess_quality(
+        det.landmarks, settings.min_visibility, det.width, det.height
+    )
+    if not quality.ok:
+        return out | {
+            "status": SessionStatus.RETAKE,
+            "quality_reasons": quality.reasons,
+        }
+    try:
+        metrics = compute_metrics(det.landmarks, det.width, det.height)
+    except MetricsError as exc:  # 기하학적으로 계산 불가 = 촬영 문제, 시스템 오류 아님
+        return out | {"status": SessionStatus.RETAKE, "quality_reasons": [str(exc)]}
+    return out | {"status": SessionStatus.DONE, "metrics": metrics}
 
 
 def run_analysis(
     session_id: str, analyzer: PoseAnalyzer, factory: sessionmaker
 ) -> None:
+    """분석 워커 진입점. 어떤 예외도 스레드풀 안에서 조용히 사라지지 않게 로그를 남긴다."""
+    try:
+        _run_analysis(session_id, analyzer, factory)
+    except Exception:
+        log.exception("analysis worker crashed session=%s", session_id)
+
+
+def _run_analysis(
+    session_id: str, analyzer: PoseAnalyzer, factory: sessionmaker
+) -> None:
     with factory() as db:
-        if not claim(db, session_id):
+        token = claim(db, session_id)
+        if token is None:
             return  # 이미 다른 워커가 처리 중이거나 끝남
-        ms = db.get(MeasurementSession, session_id)
-        ms.model_version = analyzer.model_version
-        ms.metrics_version = METRICS_VERSION
-        ms.min_visibility = settings.min_visibility
-        delete_image = False
+        image_path = db.get(MeasurementSession, session_id).image_path
+        values: dict = {
+            "model_version": analyzer.model_version,
+            "metrics_version": METRICS_VERSION,
+            "min_visibility": settings.min_visibility,
+        }
         try:
-            rgb = decode_image(Path(ms.image_path).read_bytes())
-            det = analyzer.detect(rgb)
-            ms.image_width, ms.image_height = det.width, det.height
-            if det.landmarks:  # retake여도 원천 결과를 남겨 임계값 조정 근거로 쓴다
-                ms.landmarks = [lm.__dict__ for lm in det.landmarks]
-            quality = assess_quality(det.landmarks, settings.min_visibility)
-            if quality.ok:
-                try:
-                    ms.metrics = compute_metrics(det.landmarks, det.width, det.height)
-                    ms.status = SessionStatus.DONE
-                except (
-                    MetricsError
-                ) as exc:  # 기하학적으로 계산 불가 = 촬영 문제, 시스템 오류 아님
-                    ms.quality_reasons = [str(exc)]
-                    ms.status = SessionStatus.RETAKE
-            else:
-                ms.quality_reasons = quality.reasons
-                ms.status = SessionStatus.RETAKE
-            delete_image = True
-        except (
-            Exception
-        ) as exc:  # 실패를 조용히 성공으로 두지 않고, 원본은 재처리용으로 보존
+            values |= analyze(image_path, analyzer)
+            values["image_path"] = None  # 얼굴이 담긴 원본은 분석 후 보관하지 않는다
+        except Exception as exc:  # 실패를 성공으로 두지 않고, 원본은 재처리용으로 보존
             log.exception("analysis failed session=%s", session_id)
-            ms.status = SessionStatus.FAILED
-            ms.error = type(exc).__name__
-        ms.analyzed_at = datetime.now(UTC)
-        image_path = ms.image_path
-        if delete_image:
-            ms.image_path = None  # 얼굴이 담긴 원본은 분석 후 보관하지 않는다
+            values |= {"status": SessionStatus.FAILED, "error": type(exc).__name__}
+        values["analyzed_at"] = datetime.now(UTC)
+        # 내 선점 토큰이 그대로일 때만 저장: 그 사이 다른 워커가 다시 선점했으면 덮어쓰지 않는다
+        result = db.execute(
+            update(MeasurementSession)
+            .where(
+                MeasurementSession.id == session_id,
+                MeasurementSession.status == SessionStatus.PROCESSING,
+                MeasurementSession.claim_token == token,
+            )
+            .values(**values)
+        )
         db.commit()
-        if delete_image and image_path:
+        if result.rowcount != 1:
+            log.warning("lost claim, result discarded session=%s", session_id)
+            return
+        if values["status"] != SessionStatus.FAILED:  # done/retake면 원본 삭제
             Path(image_path).unlink(missing_ok=True)
 
 
 def recover_stuck_sessions(
     factory: sessionmaker, analyzer: PoseAnalyzer, executor: Executor
 ) -> int:
-    """재시작으로 중단된 세션(processing)을 pending으로 되돌리고 pending 전부를 다시 큐잉."""
+    """재시작으로 중단된 세션(processing)을 pending으로 되돌리고 pending 전부를 다시 큐잉.
+
+    다른 프로세스가 아직 처리 중인 세션을 되돌려도, 그 워커는 선점 토큰이 바뀌어 결과를 덮어쓰지 못한다.
+    (중복 분석은 생길 수 있다. 운영에서는 SQS visibility timeout으로 대체한다.)
+    """
     with factory() as db:
         db.execute(
             update(MeasurementSession)
@@ -186,11 +217,19 @@ _CSP_DIRECTIVES = (
 KIOSK_CSP = "; ".join(_CSP_DIRECTIVES)
 
 
+@app.middleware("http")
+async def security_headers(request, call_next):
+    # /static/index.html 처럼 다른 경로로 열어도 같은 정책이 걸리도록 모든 응답에 붙인다
+    response = await call_next(request)
+    response.headers.setdefault("Content-Security-Policy", KIOSK_CSP)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
+
+
 @app.get("/", include_in_schema=False)
 def kiosk_page() -> FileResponse:
     return FileResponse(
-        STATIC_DIR / "index.html",
-        headers={"Content-Security-Policy": KIOSK_CSP, "Cache-Control": "no-store"},
+        STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"}
     )
 
 
@@ -273,6 +312,7 @@ def client_config() -> dict:
     """브라우저 가이드가 서버 품질 게이트와 같은 기준을 쓰도록 내려준다."""
     return {
         "min_visibility": settings.min_visibility,
+        "min_frontal_width_ratio": MIN_FRONTAL_WIDTH_RATIO,
         "key_landmarks": KEY_LANDMARKS,
         "model_version": app.state.analyzer.model_version,
         "metrics_version": METRICS_VERSION,
@@ -309,6 +349,15 @@ def create_subject(
     return {"id": existing.id, "external_ref": existing.external_ref}
 
 
+def _replay(dup: MeasurementSession, subject_id: str) -> dict:
+    # 같은 키를 다른 대상자에 재사용하면 엉뚱한 세션을 돌려주지 않고 거부한다
+    if dup.subject_id != subject_id:
+        raise HTTPException(
+            409, "같은 Idempotency-Key가 다른 요청에 이미 사용되었습니다"
+        )
+    return {"id": dup.id, "status": dup.status}
+
+
 @app.post("/v1/sessions", status_code=202)
 def create_session(  # 동기 함수: 디코딩·파일·DB 작업을 이벤트 루프가 아닌 스레드풀에서 실행
     org: Org,
@@ -327,7 +376,7 @@ def create_session(  # 동기 함수: 디코딩·파일·DB 작업을 이벤트 
             )
         )
         if dup is not None:  # 재전송: 새로 만들지 않고 기존 세션을 돌려준다
-            return {"id": dup.id, "status": dup.status}
+            return _replay(dup, subject_id)
 
     if image.content_type not in ALLOWED_TYPES:
         raise HTTPException(415, "JPEG 또는 PNG만 업로드할 수 있습니다")
@@ -350,13 +399,15 @@ def create_session(  # 동기 함수: 디코딩·파일·DB 작업을 이벤트 
         db.flush()  # id 확보 + 멱등 키 유니크 제약 검사
     except IntegrityError:
         db.rollback()
+        if not idempotency_key:  # 멱등 키 충돌이 아닌 제약 위반은 그대로 올린다
+            raise
         dup = db.scalar(
             select(MeasurementSession).where(
                 MeasurementSession.org_id == org.id,
                 MeasurementSession.idempotency_key == idempotency_key,
             )
         )
-        return {"id": dup.id, "status": dup.status}
+        return _replay(dup, subject_id)
     # 운영에서는 S3 같은 오브젝트 스토리지. 경로는 서버가 만든 id로만 구성한다.
     path = settings.upload_dir / org.id / f"{ms.id}.img"
     path.parent.mkdir(parents=True, exist_ok=True)

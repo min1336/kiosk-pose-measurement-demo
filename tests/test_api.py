@@ -9,15 +9,15 @@ import cv2
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app import main
 from app.config import settings
-from app.db import Base, MeasurementSession, Organization, hash_api_key
+from app.db import Base, MeasurementSession, Organization, SessionStatus, hash_api_key
 from app.pose.analyzer import Detection
-from app.pose.metrics import Landmark
+from app.pose.metrics import METRICS_VERSION, Landmark
 from tests.test_metrics import standing_pose
 
 KEY_A, KEY_B = "key-org-a", "key-org-b"
@@ -160,11 +160,11 @@ def test_upload_is_pending_then_done(ctx):
     body = get(client, session_id).json()
     assert body["status"] == "done"
     assert body["model_version"].startswith("fake@sha256:")
-    assert body["metrics_version"] == "frontal-2d-v2"
+    assert body["metrics_version"] == METRICS_VERSION
     assert body["min_visibility"] == settings.min_visibility
     assert body["image_size"] == [1280, 960]  # 각도 계산에 쓴 실제 이미지 크기
-    assert body["metrics"]["knee_alignment_asymmetry"] == pytest.approx(0, abs=0.5)
-    assert body["created_at"].endswith(("Z", "+00:00"))  # UTC 시간대 포함 (리뷰 M1)
+    assert body["metrics"]["knee_valgus_asymmetry"] == pytest.approx(0, abs=0.5)
+    assert body["created_at"].endswith(("Z", "+00:00"))  # UTC 시간대 포함
 
 
 def test_original_image_deleted_after_analysis(ctx, tmp_path):
@@ -185,7 +185,7 @@ def test_low_visibility_is_retake_and_keeps_landmarks(ctx):
     body = get(client, session_id).json()
     assert body["status"] == "retake"
     assert body["metrics"] is None and body["retake_reasons"]
-    with factory() as db:  # 임계값 조정 근거로 retake여도 원천 결과 저장 (리뷰 M4)
+    with factory() as db:  # 임계값 조정 근거로 retake여도 원천 결과 저장
         assert len(db.get(MeasurementSession, session_id).landmarks) == 33
 
 
@@ -224,12 +224,46 @@ def test_analysis_runs_once_even_if_submitted_twice(ctx):
     assert analyzer.calls == 1
 
 
-def test_claim_is_atomic(ctx):
+def test_second_claim_fails_after_first(ctx):
+    # 순차 호출로 '조건부 UPDATE' 의미만 확인한다 (진짜 동시성 검증은 아님)
     client, _, _, factory = ctx
     session_id = upload(client, make_subject(client)).json()["id"]
     with factory() as db1, factory() as db2:
-        assert main.claim(db1, session_id) is True
-        assert main.claim(db2, session_id) is False
+        assert main.claim(db1, session_id) is not None
+        assert main.claim(db2, session_id) is None
+
+
+def test_stale_worker_cannot_overwrite_result(ctx, monkeypatch, tmp_path):
+    """A가 분석하는 사이 다른 프로세스가 재시작 복구로 다시 선점하면, 늦게 끝난 A의 결과는 버린다."""
+    client, _, executor, factory = ctx
+    session_id = upload(client, make_subject(client)).json()["id"]
+    executor.jobs.clear()
+
+    def analyze_while_another_process_reclaims(image_path, analyzer):
+        with factory() as db:  # 다른 프로세스: processing → pending 복구 후 재선점
+            db.execute(
+                update(MeasurementSession)
+                .where(MeasurementSession.id == session_id)
+                .values(status=SessionStatus.PENDING)
+            )
+            db.commit()
+            assert main.claim(db, session_id) is not None
+        return {"status": SessionStatus.DONE, "metrics": {}}
+
+    monkeypatch.setattr(main, "analyze", analyze_while_another_process_reclaims)
+    main.run_analysis(session_id, FakeAnalyzer(), factory)
+    assert get(client, session_id).json()["status"] == "processing"  # A 결과 미반영
+    assert len(list(tmp_path.rglob("*.img"))) == 1  # 새 선점자가 쓸 원본도 지우지 않음
+
+
+def test_worker_crash_outside_analysis_is_logged_not_raised(ctx, caplog):
+    _, analyzer, _, _ = ctx
+
+    def broken_factory():
+        raise RuntimeError("db down")
+
+    main.run_analysis("nope", analyzer, broken_factory)  # 예외가 스레드풀로 새지 않는다
+    assert "analysis worker crashed" in caplog.text
 
 
 def test_restart_recovers_stuck_sessions(ctx):
@@ -258,6 +292,13 @@ def test_idempotency_key_prevents_duplicate_sessions(ctx):
         assert db.scalar(select(func.count()).select_from(MeasurementSession)) == 1
 
 
+def test_idempotency_key_reused_for_other_subject_is_rejected(ctx):
+    client, *_ = ctx
+    upload(client, make_subject(client, ref="M-1"), idem="capture-9")
+    r = upload(client, make_subject(client, ref="M-2"), idem="capture-9")
+    assert r.status_code == 409
+
+
 def test_subject_is_get_or_create(ctx):
     client, *_ = ctx
     r1 = client.post("/v1/subjects", data={"external_ref": "M-9"}, headers=H())
@@ -274,11 +315,24 @@ def test_rejects_bad_uploads(ctx, monkeypatch):
     sid = make_subject(client)
     assert upload(client, sid, content=b"not an image").status_code == 422
     assert upload(client, sid, ctype="application/pdf").status_code == 415
+    assert (
+        upload(client, sid, content=b"\x89PNG\r\n\x1a\n" + b"\0" * 64).status_code
+        == 422
+    )
     monkeypatch.setattr(settings, "max_upload_bytes", 100)
     assert (
         upload(client, sid, content=png_bytes(256, 256) + b"\0" * 200).status_code
         == 413
     )
+
+
+def test_rejects_decompression_bomb_before_decoding(ctx):
+    """작은 파일이 거대한 해상도로 풀리는 이미지는 전체 디코딩 전에 거른다."""
+    client, *_ = ctx
+    bomb = cv2.imencode(".png", np.zeros((5000, 5000), dtype=np.uint8))[1].tobytes()
+    assert len(bomb) < 200_000
+    r = upload(client, make_subject(client), content=bomb)
+    assert r.status_code == 422 and "해상도" in r.json()["detail"]
 
 
 def test_rejects_overlong_fields(ctx):
@@ -306,6 +360,9 @@ def test_kiosk_page_has_csp_and_no_external_scripts(ctx):
     assert "cdn.jsdelivr" not in page.text
     js = client.get("/static/kiosk.js")
     assert js.status_code == 200 and "cdn.jsdelivr" not in js.text
+    # 다른 경로로 같은 페이지를 열어도 정책이 걸린다
+    direct = client.get("/static/index.html")
+    assert "script-src 'self'" in direct.headers["content-security-policy"]
 
 
 def test_config_shares_quality_gate_with_browser(ctx):
@@ -313,6 +370,7 @@ def test_config_shares_quality_gate_with_browser(ctx):
     cfg = client.get("/v1/config").json()
     assert cfg["min_visibility"] == settings.min_visibility
     assert cfg["key_landmarks"]["left_ankle"] == 27
+    assert cfg["min_frontal_width_ratio"] > 0
 
 
 def test_only_model_file_is_exposed(ctx):

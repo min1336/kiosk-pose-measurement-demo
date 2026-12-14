@@ -15,7 +15,9 @@
 
 - `POST /v1/sessions`: 이미지를 업로드하면 즉시 `202 pending`을 응답하고, 전용 분석 스레드가 원자적으로 선점해 분석합니다. `Idempotency-Key` 헤더로 재전송 중복을 막고, 서버 재시작 시 멈춘 세션을 복구합니다.
 - 품질 게이트: 사람 미감지, 핵심 관절 가림(`visibility < 0.6`), 화면 밖, 계산 불가 자세 → `retake` (재측정 안내). 기준은 `/v1/config`로 브라우저와 공유합니다.
-- 지표(정면 2D, **픽셀 좌표로 계산**): 무릎 정면 정렬(좌·우), 좌우 차이, 어깨·골반 기울기. 정면 사진으로는 무릎 굴곡을 볼 수 없어 '정렬'로 명명했습니다.
+- 지표(정면 2D, **픽셀 좌표로 계산**): 무릎 정렬 각도(좌·우, **+ 안쪽/X자 방향, − 바깥쪽/O자 방향**), 좌우 차이, 어깨·골반 기울기
+- 정면이 아니면(뒤돌거나 옆으로 섬) `retake`. 정면 사진으로는 무릎 굴곡을 볼 수 없다는 한계는 문서에 적었습니다.
+- 업로드 이미지는 전체 디코딩 전에 헤더의 해상도로 거릅니다(디코딩 폭탄 방지).
 - 재현 정보 저장: `model_version`(모델 파일 sha256 포함), `metrics_version`, `min_visibility`, 이미지 크기
 - 원본 이미지는 분석 후 삭제(`failed`만 재처리용으로 보존). 키오스크는 CSP와 자체 호스팅 에셋을 사용합니다.
 - 한계는 [ARCHITECTURE.md 6-1](ARCHITECTURE.md)에 정리했습니다.
@@ -61,7 +63,7 @@ app/
   config.py          환경 변수 설정
   pose/analyzer.py   MediaPipe PoseLandmarker 래퍼 (Tasks API)
   pose/metrics.py    지표 계산·품질 판정 (순수 함수)
-scripts/             seed, 단일 이미지 분석
+scripts/             seed, 단일 이미지 분석, fetch_assets(모델·웹 에셋 sha256 검증 다운로드)
 tests/               pytest
 models/              pose_landmarker_lite.task
 ```

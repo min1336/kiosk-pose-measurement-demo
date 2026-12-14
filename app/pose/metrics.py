@@ -9,15 +9,20 @@ MediaPipe와 분리된 순수 함수라 모델 없이 단위 테스트할 수 �
 - left/right는 MediaPipe 정의대로 '피험자의 해부학적' 좌우다(화면상 좌우가 아님).
 
 지표의 의미 (정면 2D 촬영의 한계)
-- 정면 사진으로는 무릎 '굴곡'을 볼 수 없다. 여기서 계산하는 것은 정면(frontal plane)
-  정렬 각도로, 다리가 안/밖으로 휜 정도에 가깝다. 굴곡은 측면 촬영이나 영상이 필요하다.
+- 정면 사진으로는 무릎 '굴곡'을 볼 수 없다. 여기서 계산하는 것은 정면(frontal plane)에서
+  무릎이 고관절-발목 선에서 벗어난 각도이며, 부호로 방향을 구분한다.
+  + = 외반(valgus, 무릎이 안쪽으로 모임, X자 방향), − = 내반(varus, 밖으로 벌어짐, O자 방향).
+  부호가 없으면 X자와 O자가 같은 값이 되고, 한쪽 X·한쪽 O인 경우 좌우 차이가 0이 된다.
 - 검증되지 않은 기능 지표이며 진단이 아니다.
 """
 
 import math
 from dataclasses import dataclass, field
 
-METRICS_VERSION = "frontal-2d-v2"
+METRICS_VERSION = "frontal-2d-v3"
+
+# 정면 판정: 어깨 폭 / 몸통 높이(픽셀). 정면은 약 0.7~0.9, 옆으로 서면 0.1 근처까지 떨어진다.
+MIN_FRONTAL_WIDTH_RATIO = 0.35
 
 # MediaPipe Pose 랜드마크 인덱스 (33개 중 정면 기능평가에 쓰는 것만)
 L_SHOULDER, R_SHOULDER = 11, 12
@@ -83,12 +88,28 @@ def tilt_degrees(left: tuple[float, float], right: tuple[float, float]) -> float
     return math.degrees(math.atan2(left[1] - right[1], dx))
 
 
+def facing_problem(lm: list[Landmark], width: int, height: int) -> str | None:
+    """정면을 보고 섰는지 확인. 문제가 있으면 사유, 없으면 None.
+
+    - 비거울 원본에서 정면이면 해부학적 왼쪽이 x가 크다. 뒤돌면 좌우 순서가 뒤집힌다.
+    - 옆으로 서면 어깨 폭이 몸통 높이에 비해 크게 줄어든다.
+    """
+    ls, rs = _px(lm[L_SHOULDER], width, height), _px(lm[R_SHOULDER], width, height)
+    lh, rh = _px(lm[L_HIP], width, height), _px(lm[R_HIP], width, height)
+    if ls[0] <= rs[0] or lh[0] <= rh[0]:
+        return "정면을 보고 서 주세요 (좌우 순서가 뒤집힘: 뒤돌았거나 옆으로 섬)"
+    torso = abs((lh[1] + rh[1]) / 2 - (ls[1] + rs[1]) / 2)
+    if torso == 0 or math.dist(ls, rs) / torso < MIN_FRONTAL_WIDTH_RATIO:
+        return "정면을 보고 서 주세요 (어깨 폭이 좁게 보임: 옆으로 섬)"
+    return None
+
+
 def assess_quality(
-    landmarks: list[Landmark] | None, min_visibility: float
+    landmarks: list[Landmark] | None, min_visibility: float, width: int, height: int
 ) -> QualityReport:
     """결과를 보여줘도 되는지 판정한다. 틀린 결과보다 재측정 안내가 낫다.
 
-    브라우저 가이드(static/index.html)도 /v1/config로 같은 기준을 받아 같은 검사를 한다.
+    브라우저 가이드(static/kiosk.js)도 /v1/config로 같은 기준을 받아 같은 검사를 한다.
     """
     if not landmarks:
         return QualityReport(ok=False, reasons=["사람이 감지되지 않았습니다"])
@@ -99,7 +120,30 @@ def assess_quality(
             reasons.append(f"{name} 가림/불확실 (visibility={lm.visibility:.2f})")
         elif not (0.0 <= lm.x <= 1.0 and 0.0 <= lm.y <= 1.0):
             reasons.append(f"{name} 화면 밖")
+    if not reasons and (problem := facing_problem(landmarks, width, height)):
+        reasons.append(problem)
     return QualityReport(ok=not reasons, reasons=reasons)
+
+
+def knee_valgus(
+    hip: tuple[float, float],
+    knee: tuple[float, float],
+    ankle: tuple[float, float],
+    medial_x: int,
+) -> float:
+    """무릎이 고관절-발목 선에서 벗어난 각도(도, 픽셀 좌표). + 외반(안쪽), − 내반(바깥쪽).
+
+    medial_x: 이 다리의 '안쪽'이 이미지 x의 어느 방향인지 (+1 또는 −1).
+    """
+    deviation = 180.0 - joint_angle(hip, knee, ankle)
+    # 고관절→발목 벡터 기준으로 무릎이 x의 어느 쪽에 있는지 (2D 외적의 부호)
+    d = (ankle[0] - hip[0], ankle[1] - hip[1])
+    k = (knee[0] - hip[0], knee[1] - hip[1])
+    cross = d[0] * k[1] - d[1] * k[0]
+    if cross == 0:
+        return 0.0
+    knee_side_x = -1 if cross > 0 else 1  # y가 아래로 증가하는 좌표계 기준
+    return deviation if knee_side_x == medial_x else -deviation
 
 
 def compute_metrics(lm: list[Landmark], width: int, height: int) -> dict[str, float]:
@@ -107,14 +151,13 @@ def compute_metrics(lm: list[Landmark], width: int, height: int) -> dict[str, fl
     if width <= 0 or height <= 0:
         raise ValueError("이미지 크기가 올바르지 않습니다")
     p = {i: _px(lm[i], width, height) for i in KEY_LANDMARKS.values()}
+    # 정면·비거울 원본: 왼다리(이미지 오른쪽)의 안쪽은 −x, 오른다리의 안쪽은 +x
     m = {
-        # 고관절-무릎-발목 정면 정렬 (180 = 일직선, 작을수록 안/밖으로 꺾임)
-        "left_knee_frontal_alignment": joint_angle(p[L_HIP], p[L_KNEE], p[L_ANKLE]),
-        "right_knee_frontal_alignment": joint_angle(p[R_HIP], p[R_KNEE], p[R_ANKLE]),
+        "left_knee_valgus": knee_valgus(p[L_HIP], p[L_KNEE], p[L_ANKLE], medial_x=-1),
+        "right_knee_valgus": knee_valgus(p[R_HIP], p[R_KNEE], p[R_ANKLE], medial_x=+1),
         "shoulder_tilt": tilt_degrees(p[L_SHOULDER], p[R_SHOULDER]),
         "pelvic_tilt": tilt_degrees(p[L_HIP], p[R_HIP]),
     }
-    m["knee_alignment_asymmetry"] = abs(
-        m["left_knee_frontal_alignment"] - m["right_knee_frontal_alignment"]
-    )
+    # 부호 있는 값의 차이: 한쪽 X·한쪽 O면 크게 나온다
+    m["knee_valgus_asymmetry"] = abs(m["left_knee_valgus"] - m["right_knee_valgus"])
     return {k: round(v, 2) for k, v in m.items()}
