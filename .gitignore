@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+data/
+*_pose.jpg
+# 대용량 외부 에셋: scripts/fetch_assets.py가 sha256 검증 후 내려받는다
+models/*.task
+static/vendor/
+.omc/

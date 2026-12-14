@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MMOM 키오스크 데모 — 자세 측정</title>
+<style>
+  :root {
+    --bg: #0f1412; --panel: #18201d; --line: #2a3530; --text: #e8efe9; --muted: #8fa198;
+    --ok: #3ecf8e; --warn: #f5a524; --bad: #f25c54; --accent: #3ecf8e;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Pretendard", system-ui, -apple-system, sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 16px 24px;
+           border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: -0.01em; }
+  header span { color: var(--muted); font-size: 13px; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; padding: 20px 24px; }
+  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+
+  .stage { position: relative; background: #000; border-radius: 14px; overflow: hidden;
+           aspect-ratio: 4 / 3; border: 1px solid var(--line); }
+  .stage video, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%;
+           object-fit: contain; transform: scaleX(-1); } /* 거울 모드 */
+  .guide { position: absolute; left: 50%; top: 16px; transform: translateX(-50%);
+           padding: 10px 18px; border-radius: 999px; font-weight: 600; font-size: 17px;
+           background: rgba(0,0,0,.65); border: 1px solid var(--line); white-space: nowrap; }
+  .guide.ok { color: var(--ok); border-color: var(--ok); }
+  .guide.warn { color: var(--warn); border-color: var(--warn); }
+  .countdown { position: absolute; inset: 0; display: grid; place-items: center;
+               font-size: 120px; font-weight: 800; color: #fff; text-shadow: 0 4px 30px #000;
+               pointer-events: none; }
+  .fps { position: absolute; right: 12px; bottom: 10px; font: 12px ui-monospace, monospace;
+         color: var(--muted); }
+
+  aside { display: flex; flex-direction: column; gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+  .card h2 { font-size: 13px; color: var(--muted); font-weight: 600; margin: 0 0 12px;
+             text-transform: uppercase; letter-spacing: .06em; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+  input { width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line);
+          background: #0f1412; color: var(--text); font-size: 14px; }
+  button { width: 100%; padding: 12px; border: 0; border-radius: 10px; font-size: 15px;
+           font-weight: 700; cursor: pointer; margin-top: 10px; }
+  .primary { background: var(--accent); color: #062014; }
+  .primary:disabled { background: #2a3530; color: #66766e; cursor: not-allowed; }
+  .ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  .status { font-size: 13px; color: var(--muted); margin-top: 8px; min-height: 18px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td { padding: 7px 0; border-bottom: 1px solid var(--line); }
+  td:last-child { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .delta { font-size: 12px; color: var(--muted); font-weight: 500; margin-left: 6px; }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+  .b-done { background: rgba(62,207,142,.15); color: var(--ok); }
+  .b-retake { background: rgba(245,165,36,.15); color: var(--warn); }
+  .b-failed { background: rgba(242,92,84,.15); color: var(--bad); }
+  .b-pending, .b-processing { background: rgba(143,161,152,.15); color: var(--muted); }
+  ul.reasons { margin: 8px 0 0; padding-left: 18px; color: var(--warn); font-size: 13px; }
+  .history li { display: flex; justify-content: space-between; font-size: 13px; padding: 6px 0;
+                border-bottom: 1px solid var(--line); list-style: none; }
+  .history ul { padding: 0; margin: 0; }
+  .note { font-size: 11px; color: var(--muted); line-height: 1.5; }
+</style>
+</head>
+<body>
+<header>
+  <h1>MMOM 키오스크 데모 · 정면 자세 측정</h1>
+  <span>가이드는 브라우저에서 실시간, 판정은 서버에서 · 진단용 아님</span>
+</header>
+
+<main>
+  <section>
+    <div class="stage">
+      <video id="video" playsinline muted></video>
+      <canvas id="overlay"></canvas>
+      <div id="guide" class="guide warn">카메라 준비 중…</div>
+      <div id="countdown" class="countdown"></div>
+      <div id="fps" class="fps"></div>
+    </div>
+  </section>
+
+  <aside>
+    <div class="card">
+      <h2>기관 · 대상자</h2>
+      <label for="apiKey">기관 API 키 (scripts.seed 출력값 · 이 탭에만 보관)</label>
+      <input id="apiKey" type="password" autocomplete="off" placeholder="mmom_..." />
+      <label for="externalRef">대상자 번호</label>
+      <input id="externalRef" placeholder="예: M-001" />
+      <button id="btnSubject" class="ghost">대상자 선택</button>
+      <button id="btnNext" class="ghost" hidden>측정 종료 · 다음 사람</button>
+      <div id="subjectStatus" class="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>측정</h2>
+      <button id="btnMeasure" class="primary" disabled>측정 시작 (3초 후 촬영)</button>
+      <div id="measureStatus" class="status"></div>
+      <div id="result"></div>
+    </div>
+
+    <div class="card history">
+      <h2>측정 이력</h2>
+      <ul id="history"><li><span class="note">대상자를 등록하면 표시됩니다.</span></li></ul>
+    </div>
+
+    <p class="note" id="modelInfo"></p>
+    <p class="note">
+      실시간 가이드는 브라우저 MediaPipe(같은 모델 파일, VIDEO 모드), 최종 판정은 서버(IMAGE 모드)가 합니다.
+      품질 기준은 서버 /v1/config에서 받아 양쪽이 같게 씁니다. 지표는 정면 2D 정렬 각도이며 진단이 아닙니다.
+    </p>
+  </aside>
+</main>
+
+<script type="module" src="/static/kiosk.js"></script>
+</body>
+</html>

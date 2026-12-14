@@ -1,0 +1,21 @@
+[project]
+name = "mmom-pose-demo"
+version = "0.1.0"
+description = "Kiosk webcam pose measurement API demo (FastAPI + MediaPipe)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.168.0",
+    "mediapipe>=1.4.0",
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+    "python-multipart>=0.0.34",
+    "sqlalchemy>=2.1.10",
+    "uvicorn>=0.56.0",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
